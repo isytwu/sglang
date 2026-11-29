@@ -9,6 +9,7 @@ import time
 from collections import Counter, OrderedDict, deque
 from typing import TYPE_CHECKING
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import PoolName
 
 if TYPE_CHECKING:
@@ -34,13 +35,26 @@ class MambaStorageRetention:
     """Mamba state keys this rank stored in or loaded from storage, oldest first.
 
     Storing a newer state on a path supersedes the known states above it,
-    except at a fork of this rank's tree. A superseded state is removed once
-    the newer one persists.
+    except the newest ``states_per_path - 1`` of them and those at a fork of
+    this rank's tree. A superseded state is removed once the newer one persists.
     """
 
-    def __init__(self, cache: UnifiedRadixCache, capacity: int = 1 << 16):
+    def __init__(
+        self,
+        cache: UnifiedRadixCache,
+        capacity: int = 1 << 16,
+        states_per_path: int | None = None,
+    ):
+        if states_per_path is None:
+            states_per_path = envs.SGLANG_HICACHE_MAMBA_STORAGE_STATES_PER_PATH.get()
+        if states_per_path < 1:
+            raise ValueError(
+                "SGLANG_HICACHE_MAMBA_STORAGE_STATES_PER_PATH must be >= 1, "
+                f"got {states_per_path}."
+            )
         self.cache = cache
         self.capacity = capacity
+        self.states_per_path = states_per_path
         self.keys: OrderedDict[str, None] = OrderedDict()
         self.stats: Counter[str] = Counter()
         self.remover = MambaStateRemover(self.stats)
@@ -65,10 +79,15 @@ class MambaStorageRetention:
             *self.cache.get_prefix_hash_values(node_id),
             *self.cache.tree_core.get_hash_values(node_id),
         ]
-        superseded = [
-            key
+        known = [
+            (pages, key)
             for pages, key in enumerate(path, start=1)
-            if key != new_key and key in self.keys and pages not in forks
+            if key != new_key and key in self.keys
+        ]
+        # The newest states above new_key stay along with it.
+        kept = known[max(0, len(known) - (self.states_per_path - 1)) :]
+        superseded = [
+            key for pages, key in known[: len(known) - len(kept)] if pages not in forks
         ]
         for key in superseded:
             del self.keys[key]

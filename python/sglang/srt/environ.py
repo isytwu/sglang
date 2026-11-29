@@ -953,6 +953,10 @@ class Envs:
     # Remove a path's superseded Mamba states from storage (HiCache L3 and the
     # external linker) once a newer state on the path persists.
     SGLANG_ENABLE_HICACHE_MAMBA_TAIL_ONLY_STORAGE = EnvBool(True)
+    # Mamba states each radix path keeps in storage under the above, newest
+    # first. A turn that rewrites the previous turn's tail restores from the
+    # state before the newest one.
+    SGLANG_HICACHE_MAMBA_STORAGE_STATES_PER_PATH = EnvInt(1)
     SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR = EnvStr(None)
     # Enable O_DIRECT when opening NIXL POSIX backend files (bypasses OS page cache).
     # Disable with SGLANG_HICACHE_NIXL_USE_DIRECT_IO=0 or via the

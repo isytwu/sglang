@@ -166,6 +166,33 @@ class TestMambaStorageRetention(CustomTestCase):
         self.assertEqual(list(retention.keys), ["b", "elsewhere", "e"])
         self.assertEqual(retention.supersede(3, "e"), [])
 
+    def test_supersede_keeps_the_newest_states_per_path(self):
+        path_info = (
+            TreePathNodeInfo(1, 0, 0, 2, 2, 1),
+            TreePathNodeInfo(2, 1, 2, 4, 2, 2),
+            TreePathNodeInfo(3, 2, 4, 6, 2, 1),
+            TreePathNodeInfo(4, 3, 6, 8, 2, 0),
+        )
+        cache = _cache(["a", "b", "c", "d"], path_info)
+        retention = MambaStorageRetention(cache, states_per_path=2)
+        for key in ("a", "b", "c", "d"):
+            retention.remember(key)
+
+        # "d" stays as the newest state above "e"; "b" is a fork.
+        self.assertEqual(retention.supersede(4, "e"), ["a", "c"])
+        self.assertEqual(list(retention.keys), ["b", "d", "e"])
+
+        retention = MambaStorageRetention(cache, states_per_path=3)
+        for key in ("a", "b", "c", "d"):
+            retention.remember(key)
+        self.assertEqual(retention.supersede(4, "e"), ["a"])
+
+    def test_states_per_path_defaults_to_the_newest_state(self):
+        retention = MambaStorageRetention(_cache([], ()))
+        self.assertEqual(retention.states_per_path, 1)
+        with self.assertRaises(ValueError):
+            MambaStorageRetention(_cache([], ()), states_per_path=0)
+
     def test_supersede_finds_states_inside_a_whole_node(self):
         path_info = (TreePathNodeInfo(1, 0, 0, 6, 6, 0),)
         retention = MambaStorageRetention(_cache([], path_info, ["a", "b", "c"]))
