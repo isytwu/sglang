@@ -101,8 +101,20 @@ class TestPackedDraftRanges(CustomTestCase):
             _ordered_layers(entry)
 
 
-class TestUnifiedKeys(CustomTestCase):
-    def _make_linker(self, head_partition, client=None):
+class _LinkerCase(CustomTestCase):
+    """Builds a real linker over a simulated Mori client."""
+
+    @staticmethod
+    def _make_client(**calls):
+        mode = Enum("DeploymentMode", "Local StandaloneProcess")
+        return SimpleNamespace(
+            get_deployment_mode=lambda: mode.Local,
+            supports_ranged_io=lambda: True,
+            register_memory=lambda ptr, size: True,
+            **calls,
+        )
+
+    def _make_linker(self, head_partition, client=None, **extra_config):
         pool = MHATokenToKVPool(
             size=10,
             page_size=2,
@@ -152,11 +164,13 @@ class TestUnifiedKeys(CustomTestCase):
                 None,
                 params,
                 components={ComponentType.FULL},
-                extra_config={"extra_backend_tag": "tenant"},
+                extra_config={"extra_backend_tag": "tenant", **extra_config},
             )
         self.addCleanup(linker.close)
         return linker, pool
 
+
+class TestUnifiedKeys(_LinkerCase):
     def test_mori_rejects_several_head_groups_per_rank(self):
         with self.assertRaisesRegex(ValueError, "one KV head group per rank"):
             self._make_linker(head_partition=2)
@@ -186,11 +200,7 @@ class TestUnifiedKeys(CustomTestCase):
                     ctypes.memmove(ptr, objects[key][offset : offset + length], length)
             return [True] * len(keys)
 
-        mode = Enum("DeploymentMode", "Local StandaloneProcess")
-        client = SimpleNamespace(
-            get_deployment_mode=lambda: mode.Local,
-            supports_ranged_io=lambda: True,
-            register_memory=lambda ptr, size: True,
+        client = self._make_client(
             batch_put_ranges_from_ptr=put,
             batch_get_ranges_into_ptr=get,
             batch_exists=lambda keys: [key in objects for key in keys],
@@ -243,6 +253,80 @@ class TestUnifiedKeys(CustomTestCase):
             [call.args[0] for call in range_meta.call_args_list],
             [[6, 2], [8, 4], [8, 4]],
         )
+
+
+class TestTouch(_LinkerCase):
+    """A prefix that is hit on the device is renewed in the store."""
+
+    @staticmethod
+    def _pages(*keys):
+        return [PoolTransfer(name=PoolName.KV, keys=list(keys))]
+
+    def test_queued_touches_name_the_stored_objects_each_tail_first(self):
+        stored, calls = [], []
+        client = self._make_client(
+            batch_put_ranges_from_ptr=lambda keys, *_: (
+                stored.extend(keys) or [True] * len(keys)
+            ),
+            batch_touch=lambda keys: calls.append(list(keys)) or len(keys),
+        )
+        # 0 starts no thread, so the test drains the queue itself.
+        linker, _ = self._make_linker(4, client, touch_interval_s=0)
+        offload = PoolTransfer(
+            name=PoolName.KV,
+            keys=["a", "b", "c"],
+            host_indices=torch.tensor([6, 7, 2, 3, 4, 5]),
+        )
+        ready = SimpleNamespace(synchronize=lambda: None)
+        self.assertTrue(linker._run_offload([([offload], ready)]))
+        a, b, c = stored
+
+        linker.touch(self._pages("a", "b"))
+        linker.touch(self._pages("a", "b", "c"))
+        linker._touch_queue.put(None)
+        linker._touch_thread_func()
+        self.assertEqual(calls, [[b, a, c, b, a]])
+        self.assertEqual(linker._stats["touch_keys"], 5)
+        self.assertEqual(linker._stats["touched"], 5)
+
+    def test_a_failing_store_is_counted_and_does_not_end_the_thread(self):
+        replies = [RuntimeError("store down"), 1]
+        client = self._make_client(batch_touch=mock.Mock(side_effect=replies))
+        linker, _ = self._make_linker(4, client, touch_interval_s=0)
+        for _ in replies:
+            linker._touch_queue.put(self._pages("a"))
+            linker._touch_queue.put(None)
+            linker._touch_thread_func()
+        self.assertEqual(linker._stats["touch_failures"], 1)
+        self.assertEqual(linker._stats["touched"], 1)
+
+    def test_a_full_queue_drops_the_touch_instead_of_blocking(self):
+        client = self._make_client(batch_touch=len)
+        with mock.patch.object(umbp_direct_linker, "_TOUCH_QUEUE_LIMIT", 1):
+            linker, _ = self._make_linker(4, client, touch_interval_s=0)
+        linker.touch(self._pages("a"))
+        linker.touch(self._pages("b"))
+        self.assertEqual(linker._stats["touch_dropped"], 1)
+
+    def test_the_interval_needs_a_client_that_can_touch(self):
+        able, unable = self._make_client(batch_touch=len), self._make_client()
+        for client, config, expected in (
+            (able, {}, 30),
+            (able, {"touch_interval_s": 5}, 5),
+            (able, {"touch_interval_s": 0}, None),
+            (unable, {}, None),
+            (unable, {"touch_interval_s": 5}, None),
+        ):
+            with self.subTest(able=client is able, config=config):
+                linker, _ = self._make_linker(4, client, **config)
+                self.assertEqual(linker.touch_interval_s, expected)
+                self.assertEqual(linker._touch_thread.is_alive(), expected is not None)
+        for value in (-1, float("inf"), True, "soon"):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, "touch_interval_s"),
+            ):
+                self._make_linker(4, able, touch_interval_s=value)
 
 
 if __name__ == "__main__":
